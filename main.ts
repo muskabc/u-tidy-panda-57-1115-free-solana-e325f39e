@@ -11,7 +11,7 @@
 // breadth (how many names are actually rising, not just the median) nudges
 // exposure, so one strong asset cannot keep the whole book invested while
 // the rest slide. Second, exposure is volatility-scaled: when the median
-// name's hourly volatility runs well above its usual ~1.2%, the same trend
+// name's hourly volatility runs well above its usual ~1.6%, the same trend
 // signal buys less exposure, because hourly memecoin moves gap further than
 // a six-hour rebalance cadence can answer. Third, target smoothing is
 // asymmetric -- cuts toward a lower exposure are taken mostly at once,
@@ -29,10 +29,10 @@ const INITIAL_EXPOSURE = 0.8;
 const TILT_SHARE = 0.35; // fraction of exposure allocated by relative strength
 const TILT_NAMES = 4;
 const WEIGHT_CAP = 0.235; // stay clear of the 25% per-symbol cap
-const DERISK_KEEP = 0.25; // previous-target weight kept when cutting exposure
+const DERISK_KEEP = 0.4; // previous-target weight kept when cutting exposure
 const RERISK_KEEP = 0.6; // previous-target weight kept when adding exposure
 const BREADTH_WEIGHT = 0.18; // exposure swing from all-falling to all-rising
-const VOL_REFERENCE = 0.012; // typical median hourly volatility of the basket
+const VOL_REFERENCE = 0.016; // typical median hourly volatility of the basket
 const SLIDE_EXIT = -0.35; // trend score at which a name is dropped entirely
 const TRADE_GAP = 0.04; // only trade gaps above 4% of equity
 const MAX_SLIPPAGE_BPS = 300;
@@ -94,7 +94,7 @@ function computeTargets(state: BarsState, symbols: string[]): Map<string, number
   // little extra when the basket is unusually quiet. Bounded both ways so
   // this term can only temper the trend signal, never replace it.
   const medianVol = median(symbols.map((s) => hourlyVolatility(s)));
-  const volScale = clamp(VOL_REFERENCE / Math.max(medianVol, 0.004), 0.55, 1.1);
+  const volScale = clamp(VOL_REFERENCE / Math.max(medianVol, 0.004), 0.7, 1.05);
 
   const trendExposure = 0.62 + Math.tanh(3 * regime) + BREADTH_WEIGHT * (breadth - 0.5);
   let exposure = clamp(trendExposure * volScale, 0.1, 0.97);
