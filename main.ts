@@ -7,9 +7,18 @@
 // the invested weight toward the four strongest names (the other 65% stays
 // evenly spread, so a rally is still captured), and scales total exposure
 // with the median asset's trend: near-full in a broad uptrend, mostly cash
-// in a broad downtrend. Targets are smoothed toward the previous targets and
-// only traded when the gap is material, which keeps fees and slippage small.
-// A drawdown brake halves exposure after an 8% peak-to-trough fall (quarters
+// in a broad downtrend. Three refinements guard the timing signal. First,
+// breadth (how many names are actually rising, not just the median) nudges
+// exposure, so one strong asset cannot keep the whole book invested while
+// the rest slide. Second, exposure is volatility-scaled: when the median
+// name's hourly volatility runs well above its usual ~1.2%, the same trend
+// signal buys less exposure, because hourly memecoin moves gap further than
+// a six-hour rebalance cadence can answer. Third, target smoothing is
+// asymmetric -- cuts toward a lower exposure are taken mostly at once,
+// while rebuilding exposure is spread over rebalances -- and a name in a
+// steep slide is exited outright instead of being smoothed back in. Only
+// material gaps are traded, which keeps fees and slippage small. A
+// drawdown brake halves exposure after an 8% peak-to-trough fall (quarters
 // it after 12%), far inside the 25% guardrail. Everything is deterministic:
 // no clock, no randomness, no environment reads.
 
@@ -20,7 +29,11 @@ const INITIAL_EXPOSURE = 0.8;
 const TILT_SHARE = 0.35; // fraction of exposure allocated by relative strength
 const TILT_NAMES = 4;
 const WEIGHT_CAP = 0.235; // stay clear of the 25% per-symbol cap
-const SMOOTHING = 0.65; // weight kept on the previous target at each rebalance
+const DERISK_KEEP = 0.25; // previous-target weight kept when cutting exposure
+const RERISK_KEEP = 0.6; // previous-target weight kept when adding exposure
+const BREADTH_WEIGHT = 0.18; // exposure swing from all-falling to all-rising
+const VOL_REFERENCE = 0.012; // typical median hourly volatility of the basket
+const SLIDE_EXIT = -0.35; // trend score at which a name is dropped entirely
 const TRADE_GAP = 0.04; // only trade gaps above 4% of equity
 const MAX_SLIPPAGE_BPS = 300;
 
@@ -40,6 +53,20 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+// Root-mean-square hourly log step over the last day of bars. Used both to
+// normalise each name's drift and to scale the whole book's exposure.
+function hourlyVolatility(symbol: string): number {
+  const history = logCloses.get(symbol) ?? [];
+  const window = history.slice(-25);
+  if (window.length < 2) return VOL_REFERENCE;
+  let squares = 0;
+  for (let i = 1; i < window.length; i++) {
+    const step = window[i]! - window[i - 1]!;
+    squares += step * step;
+  }
+  return Math.sqrt(squares / (window.length - 1));
+}
+
 // Mean per-hour log drift over the given lookbacks, divided by the asset's
 // recent hourly volatility: a unitless "trend per unit of noise" score.
 function trendScore(symbol: string, lookbacks: number[]): number {
@@ -51,17 +78,8 @@ function trendScore(symbol: string, lookbacks: number[]): number {
     }
   }
   if (drifts.length === 0) return 0;
-  const window = history.slice(-25);
-  let squares = 0;
-  let count = 0;
-  for (let i = 1; i < window.length; i++) {
-    const step = window[i]! - window[i - 1]!;
-    squares += step * step;
-    count++;
-  }
-  const volatility = count > 0 ? Math.sqrt(squares / count) : 0.01;
   const drift = drifts.reduce((a, b) => a + b, 0) / drifts.length;
-  return drift / Math.max(volatility, 0.004);
+  return drift / Math.max(hourlyVolatility(symbol), 0.004);
 }
 
 function computeTargets(state: BarsState, symbols: string[]): Map<string, number> {
@@ -69,7 +87,17 @@ function computeTargets(state: BarsState, symbols: string[]): Map<string, number
   const fast = symbols.map((s) => trendScore(s, [3, 6]));
   const regime = 0.6 * median(fast) + 0.4 * median([...selection.values()]);
 
-  let exposure = clamp(0.62 + Math.tanh(3 * regime), 0.1, 0.97);
+  // Breadth: the share of names rising on the fast horizon. The median
+  // alone can look calm while most of the basket falls; breadth cannot.
+  const breadth = fast.filter((score) => score > 0).length / symbols.length;
+  // Volatility scale: halve-ish exposure in a volatility spike, allow a
+  // little extra when the basket is unusually quiet. Bounded both ways so
+  // this term can only temper the trend signal, never replace it.
+  const medianVol = median(symbols.map((s) => hourlyVolatility(s)));
+  const volScale = clamp(VOL_REFERENCE / Math.max(medianVol, 0.004), 0.55, 1.1);
+
+  const trendExposure = 0.62 + Math.tanh(3 * regime) + BREADTH_WEIGHT * (breadth - 0.5);
+  let exposure = clamp(trendExposure * volScale, 0.1, 0.97);
   const equity = Number(state.equity);
   if (peakEquity > 0) {
     const drawdown = 1 - equity / peakEquity;
@@ -80,6 +108,8 @@ function computeTargets(state: BarsState, symbols: string[]): Map<string, number
   const ranked = [...symbols].sort((a, b) => selection.get(b)! - selection.get(a)!);
   const leaders = ranked.slice(0, TILT_NAMES);
   const leaderWeight = leaders.reduce((sum, s) => sum + Math.max(selection.get(s)!, 0) + 0.04, 0);
+  // Names in a steep slide are dropped entirely, not merely untilted.
+  const sliding = new Set(symbols.filter((s) => selection.get(s)! < SLIDE_EXIT));
 
   const targets = new Map<string, number>();
   for (const symbol of symbols) {
@@ -87,14 +117,26 @@ function computeTargets(state: BarsState, symbols: string[]): Map<string, number
     if (leaders.includes(symbol)) {
       weight += (exposure * TILT_SHARE * (Math.max(selection.get(symbol)!, 0) + 0.04)) / leaderWeight;
     }
-    // A name in a steep slide loses even its equal-weight share.
-    if (selection.get(symbol)! < -0.35) weight = 0;
+    if (sliding.has(symbol)) weight = 0;
     targets.set(symbol, Math.min(weight, WEIGHT_CAP));
   }
 
   if (previousTargets !== null) {
+    // Asymmetric smoothing: de-risking is mostly taken now (a falling
+    // market does not wait for the next rebalance), re-risking is phased
+    // in so a one-bar bounce does not refill the book at full size.
+    const rawTotal = [...targets.values()].reduce((a, b) => a + b, 0);
+    const prevTotal = symbols.reduce((sum, s) => sum + (previousTargets!.get(s) ?? 0), 0);
+    const keep = rawTotal < prevTotal ? DERISK_KEEP : RERISK_KEEP;
     for (const symbol of symbols) {
-      targets.set(symbol, SMOOTHING * (previousTargets.get(symbol) ?? 0) + (1 - SMOOTHING) * targets.get(symbol)!);
+      // A sliding name bypasses smoothing: phasing its exit over several
+      // rebalances would keep most of the position through the slide the
+      // exit exists to avoid.
+      if (sliding.has(symbol)) {
+        targets.set(symbol, 0);
+      } else {
+        targets.set(symbol, keep * (previousTargets.get(symbol) ?? 0) + (1 - keep) * targets.get(symbol)!);
+      }
     }
   }
   return targets;
