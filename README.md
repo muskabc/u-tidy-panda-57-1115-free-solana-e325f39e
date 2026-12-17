@@ -20,8 +20,11 @@ a mild quality tilt rather than churn:
   still captured. A name in a steep slide loses even its equal share.
 - Total exposure scales with the median asset's trend: near-full in a broad
   uptrend, mostly cash in a broad downtrend.
-- Targets are smoothed toward the previous targets and only traded when the
-  gap exceeds 4% of equity, keeping fees and slippage small.
+- Targets are smoothed asymmetrically toward the previous targets (cuts
+  taken mostly at once, rebuilding phased in) and only traded when the
+  gap exceeds 6% of equity, keeping fees and slippage small. Exposure is
+  also scaled down when the basket's hourly volatility runs hot, and
+  nudged by breadth (how many names are actually rising).
 - A drawdown brake halves exposure after an 8% peak-to-trough fall and
   quarters it after 12%, well inside the 25% guardrail.
 - Per-symbol weight is capped at 23.5%, clear of the 25% harness cap.
